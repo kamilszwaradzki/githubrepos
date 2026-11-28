@@ -1,5 +1,7 @@
 # GitHub Repos API
 
+[![CI](https://github.com/kamilszwaradzki/githubrepos/actions/workflows/ci.yml/badge.svg)](https://github.com/kamilszwaradzki/githubrepos/actions/workflows/ci.yml)
+
 A REST API that lists all public, **non-fork** GitHub repositories of a given user, together with each repository's branches and the SHA of the last commit on every branch.
 
 Built with Java 21 and Spring Boot 3.5. It calls the [GitHub REST API](https://docs.github.com/en/rest) through Spring's `RestClient`.
@@ -17,7 +19,7 @@ Built with Java 21 and Spring Boot 3.5. It calls the [GitHub REST API](https://d
 
 The application starts on `http://localhost:8080`.
 
-The GitHub API base URL can be changed with the `github.api.base-url` property (default: `https://api.github.com`).
+The GitHub API base URL can be changed with the `github.api.base-url` property (default: `https://api.github.com`). Calls to GitHub time out after 2 s when connecting and 5 s when reading (`spring.http.client.connect-timeout`, `spring.http.client.read-timeout`).
 
 ## Endpoint
 
@@ -29,7 +31,9 @@ GET /repositories/{username}
 |--------|------------------------------------------------------|
 | 200    | List of non-fork repositories (may be empty)         |
 | 404    | GitHub user does not exist                           |
-| 502    | GitHub API failed or returned an invalid response    |
+| 502    | GitHub returned data that cannot be read             |
+| 503    | GitHub rate limit exceeded                           |
+| 503    | GitHub is unreachable, timed out or returned 5xx     |
 
 ### Example: success
 
@@ -78,7 +82,15 @@ The integration tests start the application on a random port and call it with `W
 - filtering out forks (the stubs contain both fork and non-fork repositories),
 - a user with no repositories,
 - a user that does not exist (404),
-- an invalid GitHub response (502).
+- invalid data in the repository list and in the branch list (502),
+- an exceeded rate limit (503),
+- a GitHub server error and a timeout (503),
+- fetching branches in parallel, with the repository order preserved.
+
+## Design notes
+
+- **Branches are fetched in parallel on virtual threads.** Each repository needs its own `/branches` call, so a user with 30 repositories means 31 HTTP calls. Run one after another, the response time grows with the number of repositories. The calls run on a virtual-thread-per-task executor (Java 21) and are joined in the original order, so the total time is close to the slowest single call. A virtual thread blocked on I/O does not hold an OS thread, so the blocking `RestClient` code stays simple.
+- **Each failure has its own status.** Data that cannot be deserialized (for example a branch without `commit`) is a `502`: GitHub answered, but not with what the API promises. An exceeded rate limit (`429`, or `403` with `x-ratelimit-remaining: 0`) and an unreachable or failing GitHub are `503`, because retrying later can succeed. Other `403` responses are not treated as rate limiting.
 
 ## Limitations
 
