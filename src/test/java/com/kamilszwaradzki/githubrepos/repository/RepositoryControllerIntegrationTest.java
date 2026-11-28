@@ -6,6 +6,12 @@ import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Duration;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
 import org.junit.jupiter.api.Test;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
@@ -20,7 +26,8 @@ import org.wiremock.spring.InjectWireMock;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "spring.http.client.read-timeout=1s")
 @AutoConfigureWebTestClient
 @EnableWireMock(@ConfigureWireMock(name = "github", baseUrlProperties = "github.api.base-url"))
 class RepositoryControllerIntegrationTest {
@@ -126,6 +133,110 @@ class RepositoryControllerIntegrationTest {
         JSONAssert.assertEquals("""
                 {"status": 502, "message": "GitHub API returned an invalid response"}
                 """, responseBody, JSONCompareMode.STRICT);
+    }
+
+    @Test
+    void shouldReturnBadGatewayWhenGithubReturnsInvalidBranches() throws Exception {
+        // given
+        github.stubFor(get(urlEqualTo("/users/octocat/repos")).willReturn(okJson("""
+                [
+                  {"name": "hello-world", "fork": false, "owner": {"login": "octocat"}}
+                ]
+                """)));
+        github.stubFor(get(urlEqualTo("/repos/octocat/hello-world/branches")).willReturn(okJson("""
+                [
+                  {"name": "main"}
+                ]
+                """)));
+
+        // when
+        final var responseBody = getRepositories("octocat", HttpStatus.BAD_GATEWAY);
+
+        // then
+        JSONAssert.assertEquals("""
+                {"status": 502, "message": "GitHub API returned an invalid response"}
+                """, responseBody, JSONCompareMode.STRICT);
+    }
+
+    @Test
+    void shouldReturnServiceUnavailableWhenGithubRateLimitIsExceeded() throws Exception {
+        // given
+        github.stubFor(get(urlEqualTo("/users/octocat/repos")).willReturn(aResponse()
+                .withStatus(403)
+                .withHeader("Content-Type", "application/json")
+                .withHeader("x-ratelimit-remaining", "0")
+                .withBody("""
+                        {"message": "API rate limit exceeded"}
+                        """)));
+
+        // when
+        final var responseBody = getRepositories("octocat", HttpStatus.SERVICE_UNAVAILABLE);
+
+        // then
+        JSONAssert.assertEquals("""
+                {"status": 503, "message": "GitHub API rate limit exceeded"}
+                """, responseBody, JSONCompareMode.STRICT);
+    }
+
+    @Test
+    void shouldReturnServiceUnavailableWhenGithubFails() throws Exception {
+        // given
+        github.stubFor(get(urlEqualTo("/users/octocat/repos")).willReturn(aResponse().withStatus(500)));
+
+        // when
+        final var responseBody = getRepositories("octocat", HttpStatus.SERVICE_UNAVAILABLE);
+
+        // then
+        JSONAssert.assertEquals("""
+                {"status": 503, "message": "GitHub API is unavailable"}
+                """, responseBody, JSONCompareMode.STRICT);
+    }
+
+    @Test
+    void shouldReturnServiceUnavailableWhenGithubTimesOut() throws Exception {
+        // given
+        github.stubFor(get(urlEqualTo("/users/octocat/repos")).willReturn(okJson("[]").withFixedDelay(3_000)));
+
+        // when
+        final var responseBody = getRepositories("octocat", HttpStatus.SERVICE_UNAVAILABLE);
+
+        // then
+        JSONAssert.assertEquals("""
+                {"status": 503, "message": "GitHub API is unavailable"}
+                """, responseBody, JSONCompareMode.STRICT);
+    }
+
+    @Test
+    void shouldFetchBranchesInParallel() throws Exception {
+        // given
+        final var repositoryCount = 5;
+        final var branchDelayMillis = 600;
+        final var repositories = IntStream.rangeClosed(1, repositoryCount)
+                .mapToObj("{\"name\": \"repo-%d\", \"fork\": false, \"owner\": {\"login\": \"octocat\"}}"::formatted)
+                .collect(Collectors.joining(",", "[", "]"));
+        github.stubFor(get(urlEqualTo("/users/octocat/repos")).willReturn(okJson(repositories)));
+        IntStream.rangeClosed(1, repositoryCount).forEach(index -> github.stubFor(
+                get(urlEqualTo("/repos/octocat/repo-%d/branches".formatted(index)))
+                        .willReturn(okJson("""
+                                [{"name": "main", "commit": {"sha": "sha-%d"}}]
+                                """.formatted(index)).withFixedDelay(branchDelayMillis))));
+
+        // when
+        final var start = System.nanoTime();
+        final var responseBody = getRepositories("octocat", HttpStatus.OK);
+        final var elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+        // then
+        assertThat(elapsed).isLessThan(Duration.ofMillis((long) repositoryCount * branchDelayMillis / 2));
+        JSONAssert.assertEquals("""
+                [
+                  {"repositoryName": "repo-1", "branches": [{"lastCommitSha": "sha-1"}]},
+                  {"repositoryName": "repo-2", "branches": [{"lastCommitSha": "sha-2"}]},
+                  {"repositoryName": "repo-3", "branches": [{"lastCommitSha": "sha-3"}]},
+                  {"repositoryName": "repo-4", "branches": [{"lastCommitSha": "sha-4"}]},
+                  {"repositoryName": "repo-5", "branches": [{"lastCommitSha": "sha-5"}]}
+                ]
+                """, responseBody, JSONCompareMode.STRICT_ORDER);
     }
 
     private String getRepositories(final String username, final HttpStatus expectedStatus) {
