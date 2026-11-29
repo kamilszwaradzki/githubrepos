@@ -85,11 +85,12 @@ The integration tests start the application on a random port and call it with `W
 - invalid data in the repository list and in the branch list (502),
 - an exceeded rate limit (503),
 - a GitHub server error and a timeout (503),
-- fetching branches in parallel, with the repository order preserved.
+- fetching branches in parallel without exceeding the concurrency limit, with the repository order preserved.
 
 ## Design notes
 
 - **Branches are fetched in parallel on virtual threads.** Each repository needs its own `/branches` call, so a user with 30 repositories means 31 HTTP calls. Run one after another, the response time grows with the number of repositories. The calls run on a virtual-thread-per-task executor (Java 21) and are joined in the original order, so the total time is close to the slowest single call. A virtual thread blocked on I/O does not hold an OS thread, so the blocking `RestClient` code stays simple.
+- **At most 10 branch calls run at the same time.** Without a limit, a user with 300 repositories would mean 300 simultaneous calls, which triggers GitHub's [secondary rate limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits). A fair `Semaphore` in `GithubClient` caps the calls in flight. The client is a singleton, so the cap applies to the whole application: concurrent requests to this API share it instead of each getting its own 10. The limit is set by `github.api.max-concurrent-branch-requests` (default: `10`). Waiting on a `Semaphore` does not pin a virtual thread to its OS thread, unlike `synchronized` in Java 21.
 - **Each failure has its own status.** Data that cannot be deserialized (for example a branch without `commit`) is a `502`: GitHub answered, but not with what the API promises. An exceeded rate limit (`429`, or `403` with `x-ratelimit-remaining: 0`) and an unreachable or failing GitHub are `503`, because retrying later can succeed. Other `403` responses are not treated as rate limiting.
 
 ## Limitations

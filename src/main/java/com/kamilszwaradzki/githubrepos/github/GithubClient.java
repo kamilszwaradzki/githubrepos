@@ -2,6 +2,7 @@ package com.kamilszwaradzki.githubrepos.github;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
 import org.slf4j.Logger;
@@ -28,8 +29,19 @@ public class GithubClient {
 
     private final RestClient restClient;
 
+    /**
+     * Shared by all incoming requests, so the limit holds for the whole application:
+     * GitHub's secondary rate limit counts concurrent calls per client, not per request.
+     */
+    private final Semaphore branchRequestPermits;
+
     public GithubClient(final RestClient.Builder restClientBuilder,
-                        @Value("${github.api.base-url}") final String baseUrl) {
+                        @Value("${github.api.base-url}") final String baseUrl,
+                        @Value("${github.api.max-concurrent-branch-requests}") final int maxConcurrentBranchRequests) {
+        if (maxConcurrentBranchRequests < 1) {
+            throw new IllegalArgumentException("github.api.max-concurrent-branch-requests must be at least 1");
+        }
+        this.branchRequestPermits = new Semaphore(maxConcurrentBranchRequests, true);
         this.restClient = restClientBuilder
                 .baseUrl(baseUrl)
                 .defaultHeaders(headers -> headers.setAccept(List.of(GITHUB_JSON)))
@@ -63,10 +75,24 @@ public class GithubClient {
     public List<GithubBranch> fetchBranches(final String owner, final String repositoryName) {
         log.debug("Fetching branches of repository '{}/{}'", owner, repositoryName);
         final var description = "branches of repository '%s/%s'".formatted(owner, repositoryName);
-        return call(description, () -> restClient.get()
-                .uri("/repos/{owner}/{repository}/branches", owner, repositoryName)
-                .retrieve()
-                .body(new ParameterizedTypeReference<List<GithubBranch>>() {}));
+        acquireBranchRequestPermit(description);
+        try {
+            return call(description, () -> restClient.get()
+                    .uri("/repos/{owner}/{repository}/branches", owner, repositoryName)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<List<GithubBranch>>() {}));
+        } finally {
+            branchRequestPermits.release();
+        }
+    }
+
+    private void acquireBranchRequestPermit(final String description) {
+        try {
+            branchRequestPermits.acquire();
+        } catch (final InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new GithubUnavailableException("Interrupted while waiting to fetch " + description, exception);
+        }
     }
 
     private static boolean isRateLimited(final ClientHttpResponse response) throws IOException {

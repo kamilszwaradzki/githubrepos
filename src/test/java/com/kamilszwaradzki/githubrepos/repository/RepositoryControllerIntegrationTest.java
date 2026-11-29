@@ -27,10 +27,15 @@ import org.wiremock.spring.InjectWireMock;
 import com.github.tomakehurst.wiremock.WireMockServer;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "spring.http.client.read-timeout=1s")
+        properties = {
+                "spring.http.client.read-timeout=1s",
+                "github.api.max-concurrent-branch-requests=" + RepositoryControllerIntegrationTest.MAX_CONCURRENT_BRANCH_REQUESTS
+        })
 @AutoConfigureWebTestClient
 @EnableWireMock(@ConfigureWireMock(name = "github", baseUrlProperties = "github.api.base-url"))
 class RepositoryControllerIntegrationTest {
+
+    static final int MAX_CONCURRENT_BRANCH_REQUESTS = 2;
 
     @Autowired
     private WebTestClient webTestClient;
@@ -207,10 +212,10 @@ class RepositoryControllerIntegrationTest {
     }
 
     @Test
-    void shouldFetchBranchesInParallel() throws Exception {
+    void shouldFetchBranchesInParallelWithinConcurrencyLimit() throws Exception {
         // given
-        final var repositoryCount = 5;
-        final var branchDelayMillis = 600;
+        final var repositoryCount = 6;
+        final var branchDelayMillis = 500;
         final var repositories = IntStream.rangeClosed(1, repositoryCount)
                 .mapToObj("{\"name\": \"repo-%d\", \"fork\": false, \"owner\": {\"login\": \"octocat\"}}"::formatted)
                 .collect(Collectors.joining(",", "[", "]"));
@@ -227,14 +232,19 @@ class RepositoryControllerIntegrationTest {
         final var elapsed = Duration.ofNanos(System.nanoTime() - start);
 
         // then
-        assertThat(elapsed).isLessThan(Duration.ofMillis((long) repositoryCount * branchDelayMillis / 2));
+        final var rounds = repositoryCount / MAX_CONCURRENT_BRANCH_REQUESTS;
+        final var sequentialTime = Duration.ofMillis((long) repositoryCount * branchDelayMillis);
+        assertThat(elapsed)
+                .isGreaterThanOrEqualTo(Duration.ofMillis((long) rounds * branchDelayMillis))
+                .isLessThan(sequentialTime);
         JSONAssert.assertEquals("""
                 [
                   {"repositoryName": "repo-1", "branches": [{"lastCommitSha": "sha-1"}]},
                   {"repositoryName": "repo-2", "branches": [{"lastCommitSha": "sha-2"}]},
                   {"repositoryName": "repo-3", "branches": [{"lastCommitSha": "sha-3"}]},
                   {"repositoryName": "repo-4", "branches": [{"lastCommitSha": "sha-4"}]},
-                  {"repositoryName": "repo-5", "branches": [{"lastCommitSha": "sha-5"}]}
+                  {"repositoryName": "repo-5", "branches": [{"lastCommitSha": "sha-5"}]},
+                  {"repositoryName": "repo-6", "branches": [{"lastCommitSha": "sha-6"}]}
                 ]
                 """, responseBody, JSONCompareMode.STRICT_ORDER);
     }
